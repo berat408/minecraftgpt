@@ -10,7 +10,7 @@ import net.minecraft.network.chat.Component;
 import java.io.File;
 
 /** Tek bir ekranın (intro/ana menü/ESC/game over) ayarları. */
-public class ScreenSettingsScreen extends Screen {
+public class ScreenSettingsScreen extends Screen implements OwnScreen {
     private final Screen parent;
     private final ScreenType type;
     private final ScreenSettings s;

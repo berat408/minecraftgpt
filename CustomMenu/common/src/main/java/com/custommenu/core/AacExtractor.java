@@ -67,15 +67,39 @@ public final class AacExtractor {
         return new int[]{v, i};
     }
 
+    /** AudioSpecificConfig'in ilk alanı: ses nesne tipi (2 = AAC-LC, 5 = HE-AAC/SBR, 29 = HE-AACv2). */
+    public static int objectType(byte[] asc) {
+        if (asc == null || asc.length < 2) return -1;
+        int t = (asc[0] & 0xFF) >> 3;
+        if (t == 31) t = 32 + (((asc[0] & 7) << 3) | ((asc[1] & 0xFF) >> 5));
+        return t;
+    }
+
+    /** Bazı kodlayıcılar (ör. ffmpeg) AudioSpecificConfig sonuna ek bayt (senkron uzantısı: 56 e5 ..) koyar.
+     *  Standart kısım 2 bayttır (açık frekans varsa 5). Fazlası, uzantıyı tanımayan çözücülerde 'profil bilinmiyor' hatasına yol açabilir. */
+    public static byte[] normalizeAsc(byte[] asc) {
+        int ot = objectType(asc);
+        if (ot < 1 || ot > 4 || asc.length < 2) return asc;
+        int freqIdx = ((asc[0] & 7) << 1) | ((asc[1] & 0xFF) >> 7);
+        int min = freqIdx == 15 ? 5 : 2;
+        int chanCfg = freqIdx == 15 ? 0 : ((asc[1] & 0x78) >> 3);
+        if (freqIdx == 15 && asc.length >= 5) chanCfg = (asc[4] >> 3) & 0xF; // yaklaşık; açık frekansta kırpma yapma
+        if (freqIdx == 15 || chanCfg == 0) return asc; // PCE/özel durum: dokunma
+        return asc.length > min ? java.util.Arrays.copyOf(asc, min) : asc;
+    }
+
     public static Pcm decode(File f, int maxShorts, BooleanSupplier cancelled) throws Exception {
         byte[] asc = findAsc(f);
+        int ot = objectType(asc);
+        if (ot < 1 || ot > 4) // JCodec AAC-LC (ve Main/SSR/LTP çekirdeği) çözer; HE-AAC (SBR) çözmez
+            throw new IllegalStateException("AAC türü desteklenmiyor (nesne tipi " + ot + "); ses AAC-LC olmalı");
         Object chan = Refl.callStatic("org.jcodec.common.io.NIOUtils", "readableChannel", f);
         try {
             Object dem = Refl.callStatic("org.jcodec.containers.mp4.demuxer.MP4Demuxer", "createMP4Demuxer", chan);
             List<?> tracks = (List<?>) Refl.call(dem, "getAudioTracks");
             if (tracks == null || tracks.isEmpty()) throw new IllegalStateException("Dosyada ses kanalı yok");
             Object tr = tracks.get(0);
-            Object dec = Refl.newInstance("org.jcodec.codecs.aac.AACDecoder", ByteBuffer.wrap(asc));
+            Object dec = Refl.newInstance("org.jcodec.codecs.aac.AACDecoder", ByteBuffer.wrap(normalizeAsc(asc)));
 
             Pcm out = new Pcm();
             short[] buf = new short[1 << 20]; int len = 0;

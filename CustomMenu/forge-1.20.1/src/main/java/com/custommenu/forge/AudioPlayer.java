@@ -8,6 +8,7 @@ import javazoom.jl.decoder.Header;
 import javazoom.jl.decoder.SampleBuffer;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.openal.AL10;
+import org.lwjgl.openal.AL11;
 import org.lwjgl.openal.ALC10;
 import org.lwjgl.stb.STBVorbis;
 import org.lwjgl.system.MemoryStack;
@@ -64,10 +65,32 @@ public final class AudioPlayer {
     private static final ArrayDeque<Integer> free = new ArrayDeque<>();
     private static ShortBuffer upload;
     private static float lastVol = 1f; private static boolean lastLoop = true;
+    // ses saati: video buna göre ilerler (ana saat)
+    private static final ArrayDeque<Integer> queuedFrames = new ArrayDeque<>();
+    private static long playedFrames = 0;
+    private static volatile boolean clockValid, clockPlaying;
+    private static volatile double clockBase; private static volatile long clockAtNs;
 
     private AudioPlayer() { }
 
     public static boolean isActive(String path) { return !key.isEmpty() && key.equals(path); }
+    /** Ses saati (saniye): çalan sesin gerçek konumu; ticklar arası ekstrapole edilir. Kullanılamıyorsa -1. Her thread'den okunabilir. */
+    public static double clockSeconds() {
+        if (!clockValid) return -1;
+        return clockBase + (clockPlaying ? (System.nanoTime() - clockAtNs) / 1e9 : 0);
+    }
+
+    /** Hata metnini kullanıcıya kısa ve anlaşılır göster; ayrıntı log'da. */
+    static String friendly(Throwable t) {
+        String all = String.valueOf(t);
+        if (all.contains("AAC")) return all.contains("nesne tipi") ? "AAC türü desteklenmiyor (AAC-LC gerekli)" : "AAC ses çözülemedi";
+        if (all.contains("NoClassDefFound") || all.contains("ClassNotFound")) return "ses çözücü bulunamadı";
+        if (all.contains("OpenAL")) return "ses aygıtı hatası";
+        if (all.contains("Dosya bulunamadı")) return "ses dosyası bulunamadı";
+        if (all.contains("2'den fazla")) return "2'den fazla kanal desteklenmiyor";
+        return "ses çözülemedi";
+    }
+
     public static boolean hasFailed() { return !failedKey.isEmpty(); }
     public static boolean isPlaying() {
         try { return source != 0 && AL10.alGetSourcei(source, AL10.AL_SOURCE_STATE) == AL10.AL_PLAYING; } catch (Throwable t) { return false; }
@@ -101,7 +124,7 @@ public final class AudioPlayer {
             pump(s, volume);
         } catch (Throwable t) {
             LOG.warn("CustomMenu: ses hatası", t);
-            status = "Ses hatası: " + t;
+            status = "Ses hatası: " + friendly(t);
             String k = path; stop(); failedKey = k;
         }
     }
@@ -120,7 +143,11 @@ public final class AudioPlayer {
         }
         AL10.alSourcef(source, AL10.AL_GAIN, volume);
         int processed = AL10.alGetSourcei(source, AL10.AL_BUFFERS_PROCESSED);
-        for (int i = 0; i < processed; i++) free.add(AL10.alSourceUnqueueBuffers(source));
+        for (int i = 0; i < processed; i++) {
+            free.add(AL10.alSourceUnqueueBuffers(source));
+            Integer fr = queuedFrames.poll();
+            if (fr != null) playedFrames += fr;
+        }
         while (!free.isEmpty()) {
             short[] chunk = s.q.poll();
             if (chunk == null) break;
@@ -134,7 +161,16 @@ public final class AudioPlayer {
             if (queued > 0) AL10.alSourcePlay(source);                       // veri yetmeyip durduysa sürdür
             else if (s.ended && s.q.isEmpty()) { status = "Ses bitti"; return; }
         }
+        updateClock(s, st);
         status = "Ses çalıyor";
+    }
+
+    private static void updateClock(Stream s, int st) {
+        int off = AL10.alGetSourcei(source, AL11.AL_SAMPLE_OFFSET);
+        clockBase = (playedFrames + off) / (double) Math.max(1, rate);
+        clockAtNs = System.nanoTime();
+        clockPlaying = st == AL10.AL_PLAYING;
+        clockValid = true;
     }
 
     private static void fill(int buf, short[] chunk) {
@@ -143,6 +179,7 @@ public final class AudioPlayer {
         upload.flip();
         AL10.alBufferData(buf, format, upload, rate);
         check("veri");
+        queuedFrames.add(chunk.length / Math.max(1, format == AL10.AL_FORMAT_MONO16 ? 1 : 2));
     }
 
     private static void startSource(Stream s, float volume) {
@@ -151,7 +188,7 @@ public final class AudioPlayer {
         rate = s.rate; format = s.ch == 1 ? AL10.AL_FORMAT_MONO16 : AL10.AL_FORMAT_STEREO16;
         upload = BufferUtils.createShortBuffer(Math.max(4096, rate * Math.max(1, s.ch)));
         source = AL10.alGenSources(); check("kaynak");
-        free.clear(); nBufs = 0;
+        free.clear(); nBufs = 0; queuedFrames.clear(); playedFrames = 0;
         for (int i = 0; i < NBUF; i++) { bufs[i] = AL10.alGenBuffers(); nBufs++; free.add(bufs[i]); }
         check("buffer");
         while (!free.isEmpty()) {
@@ -164,6 +201,7 @@ public final class AudioPlayer {
         AL10.alSourcei(source, AL10.AL_SOURCE_RELATIVE, 1);
         AL10.alSourcef(source, AL10.AL_GAIN, volume);
         AL10.alSourcePlay(source); check("çal");
+        updateClock(s, AL10.AL_PLAYING);
         status = "Ses çalıyor";
     }
 
@@ -176,6 +214,7 @@ public final class AudioPlayer {
             for (int i = 0; i < nBufs; i++) AL10.alDeleteBuffers(bufs[i]);
         } catch (Throwable ignored) { }
         source = 0; nBufs = 0; free.clear(); upload = null;
+        clockValid = false; clockPlaying = false; playedFrames = 0; queuedFrames.clear();
     }
 
     // ---------------------------------------------------------------- çözme (arka plan)
@@ -213,7 +252,7 @@ public final class AudioPlayer {
         } catch (Throwable ex) {
             if (!s.stop) {
                 LOG.warn("CustomMenu: ses çözülemedi", ex);
-                s.error = String.valueOf(ex); s.failed = true; status = "Ses hatası: " + ex;
+                s.error = String.valueOf(ex); s.failed = true; status = "Ses hatası: " + friendly(ex);
             }
         } finally {
             if (src != null) src.close();

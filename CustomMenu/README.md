@@ -41,3 +41,12 @@ Minecraft menülerini kendi fotoğraf, video, GIF ve müziklerinle kişiselleşt
 - Intro: ilk 1,5 sn siyah ekran; oyunun açılış yükü bitmeden video/ses başlamaz.
 - Derleme hatası (getPointer) önceki sürümde düzeltildi.
 - DERLENMEDİ/OYUNDA TEST EDİLMEDİ (sadece sahte API'lerle sözdizimi + ASC okuyucu gerçek MP4 ile).
+
+## Sürüm 1.4.0 (son güncelleme)
+- Ana menü ve ESC menüsündeki 'Custom Menu' kısayol tuşu varsayılan olarak KAPALI (ayardan açılır). Ayarlara Minecraft'ın kendi Seçenekler ekranından, sol üstteki tuşla girilir.
+- Menü Düzenleyici: ana menü ve ESC menüsü tuşları sürüklenir (fare/dokunmatik), konumlar config/custommenu/layout.properties'e kaydedilir; ekran dışına taşmaz; GUI ölçeği/çözünürlük değişince bozulmaz (konumlar özgün konuma göre kaydırma olarak saklanır); düzenlerken tuşlara tıklama çalışmaz; sıfırlama var.
+- Cihaz Performansı: düşük donanım optimizasyonu (kapalı), video kalitesi (Yüksek/Orta/Düşük, varsayılan Yüksek = orijinal), video oynatma optimizasyonu (kapalı), ses-görüntü senkronu (açık). Hiçbiri kendiliğinden açılmaz, kalite kendiliğinden düşmez.
+- Senkron: videonun kendi sesi çalıyorsa video SES SAATİNİ izler; geride kalırsa kare atlar, yetişemezse anahtar kareye atlar. Döngüde ses ve video birlikte baştan başlar.
+- AAC: ses ayarı baytları (AudioSpecificConfig) dosyadan okunur ve standart 2 bayta kırpılır (ffmpeg ek baytları bazı çözücülerde 'profil bilinmiyor' hatasına yol açabilir); desteklenmeyen tür (HE-AAC) için kısa hata mesajı.
+- Doğrulanan: çekirdek ve ses/video kodu sahte API'lerle derlendi; AAC ayar okuyucu 6 farklı gerçek MP4'te doğru; GIF çözücü gerçek GIF ile çalıştı.
+- DOĞRULANAMAYAN: Minecraft/Forge ile gerçek derleme, oyun içi test, Redmi 13C / Tab S10 FE Plus testleri.

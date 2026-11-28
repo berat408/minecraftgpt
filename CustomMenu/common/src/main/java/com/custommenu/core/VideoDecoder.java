@@ -14,11 +14,15 @@ import java.io.File;
 import java.util.PriorityQueue;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.DoubleSupplier;
 
-/** MP4'ü (H.264) arka planda çözer. Orijinal çözünürlük/FPS. Ses çalmaz.
- *  - Kareler zaman damgasına göre sıralanır (gerekmiyorsa sıralama kapanır, kopyalama yapılmaz).
- *  - Dizi bellek havuzundan alınır (çöp toplayıcı yükü azalır).
- *  - Çözme yetişemezse en yakın anahtar kareye atlanır; video sesle senkron kalır. */
+/**
+ * MP4'ü (H.264) arka planda çözer. Varsayılan: orijinal çözünürlük ve FPS (hiçbir kalite kaybı yok).
+ * - Zamanlama: videonun kendi sesi çalıyorsa ses saati ana saattir (video sesi izler); aksi halde duvar saati.
+ * - Geride kalınca kare atlanır, hâlâ yetişemiyorsa en yakın anahtar kareye ileri atlanır; ses kontrolsüz ilerlemez.
+ * - Kareler zaman damgasına göre sıralanır (gerekmiyorsa kapanır). Diziler havuzdan alınır (çöp yükü az).
+ * - Kalite/FPS sınırı sadece kullanıcı ayarlarsa uygulanır (configure).
+ */
 public class VideoDecoder implements Runnable {
     public static final class Frame {
         public final int w, h; public final int[] abgr;
@@ -32,26 +36,52 @@ public class VideoDecoder implements Runnable {
     public volatile boolean finished, failed;
     public volatile String error = "";
     public volatile double fpsInfo = 0;
-    public volatile int loops = 0;       // tamamlanan tur sayısı (ses ile döngü senkronu için)
-    public volatile boolean gate = true; // false ise ses hazır olana kadar oynatma başlamaz
+    public volatile int loops = 0;            // tamamlanan tur sayısı
+    public volatile boolean gate = true;      // false ise ses hazır olana kadar oynatma başlamaz
+    public volatile boolean restartAck = true; // döngüde sesin baştan başladığı onayı (tüketici verir)
+
     private volatile boolean stop;
-    private final File file; private final boolean loop; private final int maxW; // maxW <= 0: küçültme yok
+    private final File file; private final boolean loop;
     private final ArrayBlockingQueue<int[]> pool = new ArrayBlockingQueue<>(4);
     private double seekReq = -1; private boolean canSeek = true; private long lastSeekNs;
+    // ayarlar (configure)
+    private int scalePct = 100;           // 100 = orijinal
+    private int capFps = 0;               // 0 = sınırsız
+    private double seekThreshold = 0.5;   // saniye
+    private boolean audioMaster = false;  // ses saati ana saat
+    private DoubleSupplier clock;         // ses saati (sn), kullanılamıyorsa < 0
+    private int[] xmap; private int xmapSrc, xmapDst;
 
-    public VideoDecoder(File file, boolean loop, int maxW) { this.file = file; this.loop = loop; this.maxW = maxW; }
+    public VideoDecoder(File file, boolean loop) { this.file = file; this.loop = loop; }
+
+    /** Oynatmadan önce çağrılır. scalePct: 100/75/50. capFps: 0 ise sınır yok. */
+    public void configure(int scalePct, int capFps, double seekThreshold, boolean audioMaster, DoubleSupplier clock) {
+        this.scalePct = Math.max(25, Math.min(100, scalePct));
+        this.capFps = capFps; this.seekThreshold = seekThreshold;
+        this.audioMaster = audioMaster && clock != null; this.clock = clock;
+    }
+
     public void stop() { stop = true; }
     /** Tüketici kareyi kopyaladıktan sonra diziyi geri verir. */
     public void recycle(int[] a) { if (a != null) pool.offer(a); }
 
     @Override public void run() {
         try {
-            do { playOnce(); loops++; } while (loop && !stop);
+            do {
+                playOnce(); loops++;
+                if (loop && audioMaster && !stop) { // ses baştan başlasın, sonra yeni tura geç
+                    restartAck = false;
+                    long t0 = System.nanoTime();
+                    while (!restartAck && !stop && System.nanoTime() - t0 < 2_000_000_000L) Thread.sleep(5);
+                }
+            } while (loop && !stop);
             finished = true;
         } catch (Throwable t) {
             failed = true; error = String.valueOf(t);
         }
     }
+
+    private double clockNow() { DoubleSupplier c = clock; return c == null ? -1 : c.getAsDouble(); }
 
     private void playOnce() throws Exception {
         try (FileChannelWrapper ch = NIOUtils.readableChannel(file)) {
@@ -66,7 +96,7 @@ public class VideoDecoder implements Runnable {
             PriorityQueue<Item> q = new PriorityQueue<>((a, b) -> Double.compare(a.ts, b.ts));
             boolean useMeta = true, tsOk = true, monotonic = true, any = false;
             long n = 0; double minTs = 1e18, maxTs = -1e18, lastTsIn = -1e18;
-            long[] st = {-1, 0}; double[] ts0 = {0}; // st[0]=başlangıç ns, st[1]=son gösterilen ns
+            long[] st = {-1, 0}; double[] ts0 = {0}; // st[0]=başlangıç ns, st[1]=son yayınlanan ns
             lastSeekNs = System.nanoTime(); seekReq = -1;
             while (!stop) {
                 Picture pic = null; double ts = 0; boolean eof = false;
@@ -93,7 +123,7 @@ public class VideoDecoder implements Runnable {
                     q.add(new Item(ts, depth > 0 ? pic.cloneCropped() : pic)); // sıra bozulmuyorsa kopyalama yok
                 }
                 while (!q.isEmpty() && (eof || q.size() > depth) && !stop) show(q.poll(), fps, st, ts0);
-                if (seekReq >= 0) { // çözme yetişemedi: ileri atla
+                if (seekReq >= 0) { // çözme yetişemedi: ileri atla (ses ile senkron kalmak için)
                     double target = seekReq; seekReq = -1;
                     if (canSeek && useMeta && tsOk && !eof) {
                         try { Refl.call(grab, "seekToSecondSloppy", target); q.clear(); lastTsIn = -1e18; lastSeekNs = System.nanoTime(); }
@@ -107,22 +137,26 @@ public class VideoDecoder implements Runnable {
     }
 
     private void show(Item it, double fps, long[] st, double[] ts0) throws Exception {
-        if (st[0] < 0) { // oynatmayı (gerekirse sesi bekleyerek) başlat
+        if (st[0] < 0) { // oynatmayı başlat: gerekirse ses hazır olana kadar bekle
             if (!gate) publish(convert(AWTUtil.toBufferedImage(it.pic))); // bekleme sırasında ilk kare görünsün
             while (!gate && !stop) Thread.sleep(10);
+            if (audioMaster) { long w0 = System.nanoTime(); while (!stop && clockNow() < 0 && System.nanoTime() - w0 < 1_500_000_000L) Thread.sleep(5); }
             st[0] = System.nanoTime(); ts0[0] = it.ts;
         }
-        long frameNs = (long) (1e9 / fps);
-        long due = st[0] + (long) ((it.ts - ts0[0]) * 1e9), now = System.nanoTime();
-        boolean late = now - due > frameNs;
-        double lag = (now - due) / 1e9;
-        if (canSeek && lag > 0.5 && now - lastSeekNs > 2_000_000_000L && seekReq < 0) seekReq = it.ts + lag + 0.3;
-        if (!late || now - st[1] > 120_000_000L) { // geride kaldıysak dönüştürmeyi atla, en az ~8 kare/sn göster
-            publish(convert(AWTUtil.toBufferedImage(it.pic)));
-            st[1] = System.nanoTime();
-            long wait = (due - st[1]) / 1_000_000L;
-            if (wait > 0) Thread.sleep(wait);
-        }
+        double frameSec = 1.0 / fps, vt = it.ts - ts0[0];     // bu karenin video zamanı
+        long dueNs = st[0] + (long) (vt * 1e9), now = System.nanoTime();
+        double a = audioMaster ? clockNow() : -1;
+        double lag = a >= 0 ? a - vt : (now - dueNs) / 1e9;   // > 0: görüntü geride
+        boolean late = lag > frameSec;
+        if (canSeek && lag > seekThreshold && now - lastSeekNs > 2_000_000_000L && seekReq < 0) seekReq = it.ts + lag + 0.3;
+        boolean capSkip = capFps > 0 && !late && now - st[1] < (long) (1e9 / capFps) - 2_000_000L;
+        if (capSkip || (late && now - st[1] <= 120_000_000L)) return; // geride kaldıysak dönüştürmeyi atla (en az ~8 kare/sn göster)
+        Frame f = convert(AWTUtil.toBufferedImage(it.pic));
+        double a2 = audioMaster ? clockNow() : -1;
+        long waitMs = (a >= 0 && a2 >= 0) ? (long) ((vt - a2) * 1000) : (dueNs - System.nanoTime()) / 1_000_000L;
+        if (waitMs > 0) Thread.sleep(Math.min(waitMs, 250)); // kare zamanı gelmeden yayınlama
+        publish(f);
+        st[1] = System.nanoTime();
     }
 
     private void publish(Frame f) {
@@ -135,20 +169,38 @@ public class VideoDecoder implements Runnable {
         return (a != null && a.length == n) ? a : new int[n];
     }
 
+    private int[] xmapFor(int src, int dst) {
+        if (xmap == null || xmapSrc != src || xmapDst != dst) {
+            xmap = new int[dst];
+            for (int x = 0; x < dst; x++) xmap[x] = (int) ((long) x * src / dst) * 3;
+            xmapSrc = src; xmapDst = dst;
+        }
+        return xmap;
+    }
+
     private Frame convert(BufferedImage bi) {
         int W = bi.getWidth(), H = bi.getHeight();
-        boolean scale = maxW > 0 && W > maxW;
-        if (!scale && bi.getType() == BufferedImage.TYPE_3BYTE_BGR) {
+        int ow = scalePct >= 100 ? W : Math.max(1, W * scalePct / 100), oh = scalePct >= 100 ? H : Math.max(1, H * scalePct / 100);
+        if (bi.getType() == BufferedImage.TYPE_3BYTE_BGR) {
             byte[] d = ((DataBufferByte) bi.getRaster().getDataBuffer()).getData();
             if (d.length == W * H * 3) { // hızlı yol: ham B,G,R baytları
-                int[] px = buf(W * H);
-                for (int i = 0, k = 0; i < px.length; i++, k += 3)
-                    px[i] = 0xFF000000 | ((d[k] & 0xFF) << 16) | ((d[k + 1] & 0xFF) << 8) | (d[k + 2] & 0xFF);
-                return new Frame(W, H, px);
+                int[] px = buf(ow * oh);
+                if (ow == W && oh == H) {
+                    for (int i = 0, k = 0; i < px.length; i++, k += 3)
+                        px[i] = 0xFF000000 | ((d[k] & 0xFF) << 16) | ((d[k + 1] & 0xFF) << 8) | (d[k + 2] & 0xFF);
+                } else { // kullanıcı kaliteyi düşürdü: en yakın komşu örnekleme (ucuz)
+                    int[] xm = xmapFor(W, ow);
+                    for (int y = 0; y < oh; y++) {
+                        int row = (int) ((long) y * H / oh) * W * 3, o = y * ow;
+                        for (int x = 0; x < ow; x++) {
+                            int k = row + xm[x];
+                            px[o + x] = 0xFF000000 | ((d[k] & 0xFF) << 16) | ((d[k + 1] & 0xFF) << 8) | (d[k + 2] & 0xFF);
+                        }
+                    }
+                }
+                return new Frame(ow, oh, px);
             }
         }
-        float sc = scale ? (float) maxW / W : 1f;
-        int ow = Math.max(1, Math.round(W * sc)), oh = Math.max(1, Math.round(H * sc));
         BufferedImage out = bi;
         if (ow != W || oh != H) {
             out = new BufferedImage(ow, oh, BufferedImage.TYPE_INT_RGB);

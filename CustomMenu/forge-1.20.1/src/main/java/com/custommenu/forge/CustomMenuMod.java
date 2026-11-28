@@ -51,6 +51,7 @@ public class CustomMenuMod {
     public CustomMenuMod() {
         CONFIG.load();
         CONFIG.save();
+        LayoutStore.load();
         if (FMLEnvironment.dist == Dist.CLIENT) MinecraftForge.EVENT_BUS.register(new Client());
     }
 
@@ -73,7 +74,7 @@ public class CustomMenuMod {
     private static void fail(String what, Throwable t) { LOG.warn("CustomMenu: " + what, t); mediaStatus = what + ": " + t; }
 
     private static boolean isOwnScreen(Screen sc) {
-        return sc instanceof CustomMenuScreen || sc instanceof ScreenSettingsScreen || sc instanceof FileBrowserScreen;
+        return sc instanceof OwnScreen;
     }
 
     /**
@@ -177,7 +178,7 @@ public class CustomMenuMod {
         if (v != null) {
             if (!v.gate && (AudioPlayer.isPlaying() || AudioPlayer.hasFailed() || System.currentTimeMillis() - videoStartedAt > 20000)) v.gate = true;
             int lc = v.loops;
-            if (lc != lastLoops) { lastLoops = lc; if (rewindOnLoop && lc > 0) AudioPlayer.rewind(); } // video döngüsüyle ses baştan
+            if (lc != lastLoops) { lastLoops = lc; if (rewindOnLoop && lc > 0) AudioPlayer.rewind(); v.restartAck = true; } // video döngüsüyle ses baştan
             VideoDecoder.Frame f = v.latest.getAndSet(null);
             if (f != null) {
                 try {
@@ -203,20 +204,27 @@ public class CustomMenuMod {
             MediaKind kind = MediaKind.detect(file.getName());
             mediaStatus = "Yükleniyor...";
             if (kind == MediaKind.VIDEO) {
-                video = new VideoDecoder(file, loop, 0); // orijinal çözünürlük
+                video = new VideoDecoder(file, loop);
+                boolean opt = CONFIG.videoOpt || CONFIG.lowEnd;
+                int scale = CONFIG.videoQuality == 1 ? 75 : CONFIG.videoQuality == 2 ? 50 : 100; // Yüksek = orijinal
+                // video kendi sesini çalıyorsa ses saati ana saat (senkron açıksa)
+                video.configure(scale, opt ? 30 : 0, opt ? 0.25 : 0.5, CONFIG.avSync && rewindOnLoop, AudioPlayer::clockSeconds);
                 video.gate = !syncAudio; videoStartedAt = System.currentTimeMillis(); lastLoops = 0;
-                Thread t = new Thread(video, "CustomMenu-Video"); t.setDaemon(true); t.start();
+                Thread t = new Thread(video, "CustomMenu-Video"); t.setDaemon(true);
+                if (CONFIG.lowEnd) t.setPriority(Thread.NORM_PRIORITY - 1); // oyunun çizim thread'ine yer bırak
+                t.start();
             } else {
                 loading = true;
                 Thread t = new Thread(() -> {
                     try {
-                        if (kind == MediaKind.GIF) pendingGif.set(GifAnim.load(file, 720, 64_000_000L));
+                        if (kind == MediaKind.GIF) pendingGif.set(GifAnim.load(file, CONFIG.lowEnd ? 480 : 720, CONFIG.lowEnd ? 32_000_000L : 64_000_000L));
                         else {
                             BufferedImage bi = ImageIO.read(file);
                             if (bi == null) throw new IllegalStateException("Görsel okunamadı");
                             int big = Math.max(bi.getWidth(), bi.getHeight());
-                            if (big > 2560) { // çok büyük fotoğrafları hafif küçült (bellek)
-                                float sc = 2560f / big;
+                            int cap = CONFIG.lowEnd ? 1920 : 2560;
+                            if (big > cap) { // çok büyük fotoğrafları hafif küçült (bellek)
+                                float sc = (float) cap / big;
                                 BufferedImage o = new BufferedImage(Math.round(bi.getWidth() * sc), Math.round(bi.getHeight() * sc), BufferedImage.TYPE_INT_ARGB);
                                 Graphics2D gg = o.createGraphics();
                                 gg.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
@@ -286,7 +294,10 @@ public class CustomMenuMod {
         @SubscribeEvent
         public void onInit(ScreenEvent.Init.Post e) {
             Screen s = e.getScreen();
-            if (s instanceof TitleScreen || s instanceof PauseScreen)
+            boolean menu = s instanceof TitleScreen || s instanceof PauseScreen;
+            if (menu) LayoutStore.apply(s); // kayıtlı buton yerleşimi
+            // Oyunun kendi Seçenekler ekranında sol üstte HER ZAMAN; ana menü/ESC'de sadece ayardan açılırsa
+            if (s instanceof OptionsScreen || (menu && CONFIG.showShortcut && !LayoutStore.suppress))
                 e.addListener(Button.builder(Component.literal("Custom Menu"),
                         b -> Minecraft.getInstance().setScreen(new CustomMenuScreen(s))).bounds(4, 4, 90, 20).build());
             if (s instanceof TitleScreen) {

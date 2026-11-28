@@ -12,7 +12,7 @@ import java.util.*;
 import java.util.function.Consumer;
 
 /** Modun kendi dosya yöneticisi: klasörlerde gez, ara, boyutları gör, seç ve onayla. */
-public class FileBrowserScreen extends Screen {
+public class FileBrowserScreen extends Screen implements OwnScreen {
     private static final int TOP = 62, ROW = 18;
     private final Screen parent;
     private final ScreenType type;
